@@ -20,16 +20,69 @@ st.set_page_config(
     layout="wide"
 )
 
-# Permanent cloud database: configure DATABASE_URL in Streamlit Secrets.
-# Example: postgresql://postgres:YOUR_PASSWORD@db.PROJECT.supabase.co:5432/postgres?sslmode=require
+# Permanent cloud database: Supabase PostgreSQL.
+# Configure either DATABASE_URL or the individual SUPABASE_DB_* secrets.
+from urllib.parse import urlparse, unquote
 
-def get_database_url():
+
+def _secret_value(key, default=""):
     try:
-        return st.secrets.get("DATABASE_URL", os.environ.get("DATABASE_URL", ""))
+        value = st.secrets.get(key, default)
+        if value is None:
+            return default
+        return str(value).strip().strip('"').strip("'")
     except Exception:
-        return os.environ.get("DATABASE_URL", "")
+        return os.environ.get(key, default)
 
-DATABASE_URL = get_database_url()
+
+def get_database_config():
+    """Read a Supabase connection URL or separate connection settings."""
+    url = _secret_value("DATABASE_URL") or _secret_value("SUPABASE_DB_URL")
+    if url:
+        url = url.strip()
+        if url.startswith("postgres://"):
+            url = "postgresql://" + url[len("postgres://"):]
+        parsed = urlparse(url)
+        if parsed.scheme not in ("postgres", "postgresql") or not parsed.hostname:
+            raise RuntimeError(
+                "DATABASE_URL format is invalid. Use the Supabase Session Pooler connection string."
+            )
+        return {
+            "host": parsed.hostname,
+            "port": parsed.port or 5432,
+            "dbname": (parsed.path or "/postgres").lstrip("/") or "postgres",
+            "user": unquote(parsed.username or ""),
+            "password": unquote(parsed.password or ""),
+            "sslmode": "require",
+            "connect_timeout": 15,
+            "application_name": "ZARF_POS_PRO",
+        }
+
+    # Separate secrets avoid URL-encoding problems in passwords containing @, #, %, etc.
+    host = _secret_value("SUPABASE_DB_HOST")
+    user = _secret_value("SUPABASE_DB_USER")
+    password = _secret_value("SUPABASE_DB_PASSWORD")
+    if host and user and password:
+        try:
+            port = int(_secret_value("SUPABASE_DB_PORT", "5432"))
+        except ValueError:
+            raise RuntimeError("SUPABASE_DB_PORT must be a number, usually 5432 or 6543.")
+        return {
+            "host": host,
+            "port": port,
+            "dbname": _secret_value("SUPABASE_DB_NAME", "postgres"),
+            "user": user,
+            "password": password,
+            "sslmode": "require",
+            "connect_timeout": 15,
+            "application_name": "ZARF_POS_PRO",
+        }
+
+    raise RuntimeError(
+        "Supabase database settings are missing. In Streamlit Cloud → App → Settings → Secrets, "
+        "add DATABASE_URL with the Supabase Session Pooler connection string, or add "
+        "SUPABASE_DB_HOST, SUPABASE_DB_USER, SUPABASE_DB_PASSWORD, SUPABASE_DB_PORT and SUPABASE_DB_NAME."
+    )
 
 
 # ==========================================
@@ -153,14 +206,23 @@ class ConnectionAdapter:
     def close(self): return self._connection.close()
 
 def connect():
-    if not DATABASE_URL:
-        raise RuntimeError(
-            "DATABASE_URL is missing. Add your Supabase PostgreSQL connection string "
-            "in Streamlit Cloud → App settings → Secrets."
-        )
-    raw = psycopg2.connect(DATABASE_URL, connect_timeout=15, sslmode="require")
-    raw.autocommit = False
-    return ConnectionAdapter(raw)
+    try:
+        raw = psycopg2.connect(**get_database_config())
+        raw.autocommit = False
+        return ConnectionAdapter(raw)
+    except Exception as exc:
+        message = str(exc).lower()
+        if "password authentication failed" in message:
+            hint = "Supabase database password/user ghalat hai. Session Pooler ka exact username aur password check karo."
+        elif "could not translate host name" in message or "name or service not known" in message:
+            hint = "Database host ghalat hai. Supabase → Connect → Session Pooler se host copy karo."
+        elif "timeout" in message or "timed out" in message:
+            hint = "Connection timeout. Supabase project active check karo aur Session Pooler (port 5432 ya 6543) use karo."
+        elif "ssl" in message:
+            hint = "SSL connection issue. Supabase connection mein SSL required hota hai; connection details dobara copy karo."
+        else:
+            hint = "Supabase connection details, project status, host, port aur password verify karo."
+        raise RuntimeError(f"Supabase database connection failed. {hint} Technical detail: {exc}") from exc
 
 def setup_database():
     statements = [
@@ -218,13 +280,16 @@ def setup_database():
         con.close()
 
 def read_sql(query, params=()):
-    if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL is missing. Configure Supabase in Streamlit Secrets.")
-    raw = psycopg2.connect(DATABASE_URL, connect_timeout=15, sslmode="require")
+    con = connect()
     try:
-        return pd.read_sql_query(query.replace("?", "%s"), raw, params=params)
+        # Use the same adapter/placeholder handling as all other database queries.
+        cur = con.cursor()
+        cur.execute(query, params)
+        columns = [item[0] for item in cur._cursor.description]
+        rows = cur.fetchall()
+        return pd.DataFrame(rows, columns=columns)
     finally:
-        raw.close()
+        con.close()
 
 def execute(query, params=()):
     con = connect()
@@ -246,8 +311,15 @@ def money(value):
 try:
     setup_database()
 except Exception as db_error:
-    st.error("Database setup failed. Check that the app folder is writable and the database is accessible.")
-    st.exception(db_error)
+    st.error("ZARF POS database connect/setup nahi ho saka.")
+    st.warning(str(db_error))
+    st.markdown("""
+    **Supabase connection check:**
+    1. Supabase project active hona chahiye.
+    2. Supabase → Connect → **Session Pooler** se connection details copy karo.
+    3. Streamlit Cloud → App → Settings → Secrets mein credentials sahi paste karo.
+    4. Agar password mein special characters hain, individual `SUPABASE_DB_*` secrets use karo.
+    """)
     st.stop()
 
 
