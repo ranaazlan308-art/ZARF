@@ -1,10 +1,11 @@
 
 import streamlit as st
-import sqlite3
+import os
+import psycopg2
+from psycopg2 import sql as pg_sql
 import pandas as pd
 import hashlib
 import secrets
-from pathlib import Path
 from datetime import datetime
 import streamlit.components.v1 as components
 
@@ -19,7 +20,16 @@ st.set_page_config(
     layout="wide"
 )
 
-DB = str(Path(__file__).resolve().parent / "zarf_pos_pro.db")
+# Permanent cloud database: configure DATABASE_URL in Streamlit Secrets.
+# Example: postgresql://postgres:YOUR_PASSWORD@db.PROJECT.supabase.co:5432/postgres?sslmode=require
+
+def get_database_url():
+    try:
+        return st.secrets.get("DATABASE_URL", os.environ.get("DATABASE_URL", ""))
+    except Exception:
+        return os.environ.get("DATABASE_URL", "")
+
+DATABASE_URL = get_database_url()
 
 
 # ==========================================
@@ -112,125 +122,94 @@ hr {
 
 
 # ==========================================
-# DATABASE
+# DATABASE - SUPABASE POSTGRESQL (PERSISTENT CLOUD STORAGE)
 # ==========================================
 
+class CursorAdapter:
+    """Allow existing question-mark SQL placeholders with PostgreSQL."""
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def execute(self, query, params=None):
+        query = query.replace("?", "%s")
+        self._cursor.execute(query, params or ())
+        return self
+
+    def executemany(self, query, params):
+        self._cursor.executemany(query.replace("?", "%s"), params)
+        return self
+
+    def fetchone(self): return self._cursor.fetchone()
+    def fetchall(self): return self._cursor.fetchall()
+    @property
+    def rowcount(self): return self._cursor.rowcount
+    def close(self): return self._cursor.close()
+
+class ConnectionAdapter:
+    def __init__(self, connection): self._connection = connection
+    def cursor(self): return CursorAdapter(self._connection.cursor())
+    def commit(self): return self._connection.commit()
+    def rollback(self): return self._connection.rollback()
+    def close(self): return self._connection.close()
+
 def connect():
-    """Open a reliable SQLite connection for Streamlit reruns."""
-    con = sqlite3.connect(DB, timeout=30, check_same_thread=False)
-    con.execute("PRAGMA foreign_keys = ON")
-    con.execute("PRAGMA busy_timeout = 30000")
-    return con
-
-
-def _ensure_columns(cur, table, columns):
-    """Safely add columns when an older database already exists."""
-    cur.execute(f"PRAGMA table_info({table})")
-    existing = {row[1] for row in cur.fetchall()}
-    for column, definition in columns.items():
-        if column not in existing:
-            cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-
+    if not DATABASE_URL:
+        raise RuntimeError(
+            "DATABASE_URL is missing. Add your Supabase PostgreSQL connection string "
+            "in Streamlit Cloud → App settings → Secrets."
+        )
+    raw = psycopg2.connect(DATABASE_URL, connect_timeout=15, sslmode="require")
+    raw.autocommit = False
+    return ConnectionAdapter(raw)
 
 def setup_database():
-    tables = [
+    statements = [
         """CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
-            password TEXT NOT NULL)""",
+            id BIGSERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL)""",
         """CREATE TABLE IF NOT EXISTS products (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL, sku TEXT UNIQUE NOT NULL,
-            category TEXT, size TEXT, color TEXT,
-            cost REAL DEFAULT 0, price REAL DEFAULT 0, stock INTEGER DEFAULT 0)""",
+            id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, category TEXT, size TEXT, color TEXT,
+            cost DOUBLE PRECISION DEFAULT 0, price DOUBLE PRECISION DEFAULT 0, stock INTEGER DEFAULT 0)""",
         """CREATE TABLE IF NOT EXISTS customers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT, phone TEXT, address TEXT)""",
+            id BIGSERIAL PRIMARY KEY, name TEXT, phone TEXT, address TEXT)""",
         """CREATE TABLE IF NOT EXISTS suppliers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT, phone TEXT, address TEXT)""",
+            id BIGSERIAL PRIMARY KEY, name TEXT, phone TEXT, address TEXT)""",
         """CREATE TABLE IF NOT EXISTS purchases (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            supplier TEXT, product TEXT, quantity INTEGER,
-            cost REAL, total REAL, date TEXT)""",
+            id BIGSERIAL PRIMARY KEY, supplier TEXT, product TEXT, quantity INTEGER,
+            cost DOUBLE PRECISION, total DOUBLE PRECISION, date TEXT)""",
         """CREATE TABLE IF NOT EXISTS sales (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            invoice TEXT UNIQUE, customer TEXT, subtotal REAL,
-            discount REAL, total REAL, payment TEXT, date TEXT)""",
+            id BIGSERIAL PRIMARY KEY, invoice TEXT UNIQUE, customer TEXT, subtotal DOUBLE PRECISION,
+            discount DOUBLE PRECISION, total DOUBLE PRECISION, payment TEXT, date TEXT)""",
         """CREATE TABLE IF NOT EXISTS sale_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            invoice TEXT, product TEXT, sku TEXT, quantity INTEGER,
-            price REAL, cost REAL, total REAL)""",
+            id BIGSERIAL PRIMARY KEY, invoice TEXT, product TEXT, quantity INTEGER,
+            price DOUBLE PRECISION, cost DOUBLE PRECISION, total DOUBLE PRECISION)""",
         """CREATE TABLE IF NOT EXISTS online_orders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            order_number TEXT, customer TEXT, phone TEXT, product TEXT,
-            quantity INTEGER, amount REAL, status TEXT, date TEXT)""",
+            id BIGSERIAL PRIMARY KEY, order_number TEXT, customer TEXT, phone TEXT, product TEXT,
+            quantity INTEGER, amount DOUBLE PRECISION, status TEXT, date TEXT)""",
         """CREATE TABLE IF NOT EXISTS returns (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            invoice TEXT, product TEXT, sku TEXT, quantity INTEGER,
-            reason TEXT, amount REAL, date TEXT)"""
+            id BIGSERIAL PRIMARY KEY, invoice TEXT, product TEXT, quantity INTEGER,
+            reason TEXT, amount DOUBLE PRECISION, date TEXT)""",
     ]
-
-    # CREATE TABLE IF NOT EXISTS does not update an older table's columns.
-    # This migration prevents errors such as: no such column: password.
-    migrations = {
-        "users": {
-            "username": "TEXT DEFAULT 'admin'",
-            "password": "TEXT DEFAULT ''",
-        },
-        "products": {
-            "name": "TEXT DEFAULT ''", "sku": "TEXT DEFAULT ''",
-            "category": "TEXT", "size": "TEXT", "color": "TEXT",
-            "cost": "REAL DEFAULT 0", "price": "REAL DEFAULT 0",
-            "stock": "INTEGER DEFAULT 0",
-        },
-        "customers": {"name": "TEXT", "phone": "TEXT", "address": "TEXT"},
-        "suppliers": {"name": "TEXT", "phone": "TEXT", "address": "TEXT"},
-        "purchases": {
-            "supplier": "TEXT", "product": "TEXT", "quantity": "INTEGER DEFAULT 0",
-            "cost": "REAL DEFAULT 0", "total": "REAL DEFAULT 0", "date": "TEXT",
-        },
-        "sales": {
-            "invoice": "TEXT", "customer": "TEXT", "subtotal": "REAL DEFAULT 0",
-            "discount": "REAL DEFAULT 0", "total": "REAL DEFAULT 0",
-            "payment": "TEXT", "date": "TEXT",
-        },
-        "sale_items": {
-            "invoice": "TEXT", "product": "TEXT", "sku": "TEXT",
-            "quantity": "INTEGER DEFAULT 0", "price": "REAL DEFAULT 0",
-            "cost": "REAL DEFAULT 0", "total": "REAL DEFAULT 0",
-        },
-        "online_orders": {
-            "order_number": "TEXT", "customer": "TEXT", "phone": "TEXT",
-            "product": "TEXT", "quantity": "INTEGER DEFAULT 0",
-            "amount": "REAL DEFAULT 0", "status": "TEXT", "date": "TEXT",
-        },
-        "returns": {
-            "invoice": "TEXT", "product": "TEXT", "sku": "TEXT",
-            "quantity": "INTEGER DEFAULT 0", "reason": "TEXT",
-            "amount": "REAL DEFAULT 0", "date": "TEXT",
-        },
-    }
-
     con = connect()
     try:
         cur = con.cursor()
-        cur.execute("PRAGMA journal_mode = WAL")
-        for sql in tables:
-            cur.execute(sql)
+        for statement in statements: cur.execute(statement)
+        # Safe upgrades for an older PostgreSQL ZARF database.
+        migrations = {
+            "products": {"category":"TEXT", "size":"TEXT", "color":"TEXT", "cost":"DOUBLE PRECISION DEFAULT 0", "price":"DOUBLE PRECISION DEFAULT 0", "stock":"INTEGER DEFAULT 0"},
+            "sale_items": {"quantity":"INTEGER DEFAULT 0", "price":"DOUBLE PRECISION DEFAULT 0", "cost":"DOUBLE PRECISION DEFAULT 0", "total":"DOUBLE PRECISION DEFAULT 0"},
+            "returns": {"quantity":"INTEGER DEFAULT 0", "reason":"TEXT", "amount":"DOUBLE PRECISION DEFAULT 0", "date":"TEXT"},
+        }
         for table, columns in migrations.items():
-            _ensure_columns(cur, table, columns)
-
-        # Support older installations that stored the hash under password_hash.
-        cur.execute("PRAGMA table_info(users)")
-        user_columns = {row[1] for row in cur.fetchall()}
-        if "password_hash" in user_columns:
-            cur.execute("UPDATE users SET password=password_hash WHERE (password IS NULL OR password='') AND password_hash IS NOT NULL")
-
-        cur.execute("SELECT 1 FROM users WHERE username=? LIMIT 1", ("admin",))
+            for column, definition in columns.items():
+                cur.execute(f'ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}')
+        # SKU/barcode fields are no longer part of the POS.
+        cur.execute("ALTER TABLE products DROP COLUMN IF EXISTS sku")
+        cur.execute("ALTER TABLE sale_items DROP COLUMN IF EXISTS sku")
+        cur.execute("ALTER TABLE returns DROP COLUMN IF EXISTS sku")
+        cur.execute("SELECT id FROM users WHERE username=? LIMIT 1", ("admin",))
         if cur.fetchone() is None:
             default_hash = hashlib.sha256("admin123".encode("utf-8")).hexdigest()
-            cur.execute("INSERT INTO users (username, password) VALUES (?, ?)", ("admin", default_hash))
+            cur.execute("INSERT INTO users (username,password) VALUES (?,?)", ("admin", default_hash))
         con.commit()
     except Exception:
         con.rollback()
@@ -238,14 +217,14 @@ def setup_database():
     finally:
         con.close()
 
-
 def read_sql(query, params=()):
-    con = connect()
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is missing. Configure Supabase in Streamlit Secrets.")
+    raw = psycopg2.connect(DATABASE_URL, connect_timeout=15, sslmode="require")
     try:
-        return pd.read_sql_query(query, con, params=params)
+        return pd.read_sql_query(query.replace("?", "%s"), raw, params=params)
     finally:
-        con.close()
-
+        raw.close()
 
 def execute(query, params=()):
     con = connect()
@@ -253,13 +232,12 @@ def execute(query, params=()):
         cur = con.cursor()
         cur.execute(query, params)
         con.commit()
-        return cur.lastrowid
+        return None
     except Exception:
         con.rollback()
         raise
     finally:
         con.close()
-
 
 def money(value):
     return f"Rs. {float(value or 0):,.2f}"
@@ -438,7 +416,7 @@ if page == "Dashboard":
         st.subheader("LOW STOCK")
         st.dataframe(
             read_sql(
-                "SELECT name,sku,stock FROM products WHERE stock <= 5"
+                "SELECT name,category,size,color,stock FROM products WHERE stock <= 5 ORDER BY stock ASC"
             ),
             use_container_width=True
         )
@@ -453,43 +431,25 @@ elif page == "Products":
     st.title("PRODUCT INVENTORY")
 
     with st.expander("ADD NEW PRODUCT", expanded=True):
-
         with st.form("product_form"):
-
             name = st.text_input("PRODUCT NAME")
-            sku = st.text_input("SKU / BARCODE")
             category = st.text_input("CATEGORY")
             size = st.text_input("SIZE")
             color = st.text_input("COLOR")
-
             c1, c2, c3 = st.columns(3)
-
             cost = c1.number_input("COST PRICE", min_value=0.0)
             price = c2.number_input("SELLING PRICE", min_value=0.0)
             stock = c3.number_input("OPENING STOCK", min_value=0, step=1)
-
             save = st.form_submit_button("SAVE PRODUCT")
-
         if save:
-
-            if not name.strip() or not sku.strip():
-                st.error("Product name and SKU are required.")
+            if not name.strip():
+                st.error("Product name is required.")
             else:
-                try:
-                    execute("""
-                        INSERT INTO products
-                        (name,sku,category,size,color,cost,price,stock)
-                        VALUES (?,?,?,?,?,?,?,?)
-                    """, (
-                        name, sku, category, size, color,
-                        cost, price, stock
-                    ))
-
-                    st.success("Product added successfully.")
-                    st.rerun()
-
-                except sqlite3.IntegrityError:
-                    st.error("SKU already exists.")
+                execute("""INSERT INTO products (name,category,size,color,cost,price,stock)
+                           VALUES (?,?,?,?,?,?,?)""",
+                        (name.strip(), category.strip(), size.strip(), color.strip(), cost, price, int(stock)))
+                st.success("Product added successfully.")
+                st.rerun()
 
     st.subheader("PRODUCT LIST")
 
@@ -545,39 +505,15 @@ elif page == "POS Billing":
     else:
 
         with st.form("cart_form"):
-
-            barcode = st.text_input("SCAN BARCODE / SKU")
-
             product_id = st.selectbox(
-                "SELECT PRODUCT",
-                products["id"].tolist(),
-                format_func=lambda x: products.loc[
-                    products["id"] == x, "name"
-                ].iloc[0]
+                "SELECT PRODUCT", products["id"].tolist(),
+                format_func=lambda x: products.loc[products["id"] == x, "name"].iloc[0]
             )
-
-            quantity = st.number_input(
-                "QUANTITY", min_value=1, value=1, step=1
-            )
-
+            quantity = st.number_input("QUANTITY", min_value=1, value=1, step=1)
             add = st.form_submit_button("ADD TO CART")
 
         if add:
-
-            if barcode.strip():
-                matched = products[
-                    products["sku"].fillna("").astype(str).str.lower() == barcode.strip().lower()
-                ]
-
-                if matched.empty:
-                    st.error("Barcode not found.")
-                    st.stop()
-
-                product = matched.iloc[0]
-            else:
-                product = products[
-                    products["id"] == product_id
-                ].iloc[0]
+            product = products[products["id"] == product_id].iloc[0]
 
             existing = next(
                 (x for x in st.session_state.cart
@@ -598,7 +534,6 @@ elif page == "POS Billing":
                 st.session_state.cart.append({
                     "id": int(product["id"]),
                     "name": product["name"],
-                    "sku": product["sku"],
                     "price": float(product["price"]),
                     "cost": float(product["cost"]),
                     "quantity": int(quantity)
@@ -619,7 +554,7 @@ elif page == "POS Billing":
             )
 
             st.dataframe(
-                cart_df[["name", "sku", "price", "quantity", "total"]],
+                cart_df[["name", "price", "quantity", "total"]],
                 use_container_width=True
             )
 
@@ -697,12 +632,11 @@ elif page == "POS Billing":
 
                         cur.execute("""
                             INSERT INTO sale_items
-                            (invoice,product,sku,quantity,price,cost,total)
-                            VALUES (?,?,?,?,?,?,?)
+                            (invoice,product,quantity,price,cost,total)
+                            VALUES (?,?,?,?,?,?)
                         """, (
-                            invoice, item["name"], item["sku"],
-                            item["quantity"], item["price"],
-                            item["cost"], line_total
+                            invoice, item["name"], item["quantity"],
+                            item["price"], item["cost"], line_total
                         ))
 
                         cur.execute("""
@@ -1072,71 +1006,48 @@ elif page == "Online Orders":
 # ==========================================
 
 elif page == "Returns":
-
     st.title("RETURNS & EXCHANGES")
-
     sales = read_sql("SELECT invoice FROM sales ORDER BY id DESC")
     all_items = read_sql("SELECT * FROM sale_items ORDER BY id DESC")
-
     if sales.empty or all_items.empty:
         st.info("No sales available for returns.")
     else:
         with st.form("return_form"):
             invoice = st.selectbox("INVOICE", sales["invoice"].tolist())
             invoice_items = all_items[all_items["invoice"] == invoice].copy()
-
-            eligible = []
-            for _, row in invoice_items.iterrows():
-                returned = read_sql(
-                    "SELECT COALESCE(SUM(quantity), 0) AS qty FROM returns WHERE invoice=? AND sku=?",
-                    (invoice, str(row["sku"])),
+            options = []
+            for product_name in invoice_items["product"].dropna().unique().tolist():
+                sold_qty = int(invoice_items.loc[invoice_items["product"] == product_name, "quantity"].sum())
+                returned_df = read_sql(
+                    "SELECT COALESCE(SUM(quantity),0) AS qty FROM returns WHERE invoice=? AND product=?",
+                    (invoice, product_name)
                 )
-                already_returned = int(returned.iloc[0]["qty"] or 0)
-                remaining = int(row["quantity"] or 0) - already_returned
+                returned_qty = int(returned_df.iloc[0]["qty"] or 0)
+                remaining = sold_qty - returned_qty
                 if remaining > 0:
-                    eligible.append({"sku": str(row["sku"]), "name": str(row["product"]), "remaining": remaining})
-
-            if eligible:
-                sku_options = [item["sku"] for item in eligible]
-                selected_sku = st.selectbox(
-                    "PRODUCT",
-                    sku_options,
-                    format_func=lambda sku: next(
-                        f"{item['name']} | SKU: {item['sku']} | Returnable: {item['remaining']}"
-                        for item in eligible if item["sku"] == sku
-                    ),
-                )
-                selected_info = next(item for item in eligible if item["sku"] == selected_sku)
-                selected_row = invoice_items[invoice_items["sku"].astype(str) == selected_sku].iloc[0]
-                quantity = st.number_input(
-                    "RETURN QUANTITY", min_value=1,
-                    max_value=int(selected_info["remaining"]), value=1, step=1,
-                )
-                reason = st.selectbox(
-                    "REASON", ["Size Issue", "Damaged Product", "Wrong Product", "Other"]
-                )
+                    options.append({"name": product_name, "remaining": remaining})
+            if options:
+                names = [x["name"] for x in options]
+                product_name = st.selectbox("PRODUCT", names,
+                    format_func=lambda n: f"{n} | Returnable: {next(x['remaining'] for x in options if x['name'] == n)}")
+                selected_info = next(x for x in options if x["name"] == product_name)
+                selected_row = invoice_items[invoice_items["product"] == product_name].iloc[0]
+                quantity = st.number_input("RETURN QUANTITY", min_value=1, max_value=int(selected_info["remaining"]), value=1, step=1)
+                reason = st.selectbox("REASON", ["Size Issue", "Damaged Product", "Wrong Product", "Other"])
                 restock = st.checkbox("RESTOCK RETURNED ITEM", value=True)
                 save = st.form_submit_button("RECORD RETURN")
             else:
-                selected_sku = None
                 selected_row = None
                 save = st.form_submit_button("NO RETURNABLE ITEMS", disabled=True)
-
         if save and selected_row is not None:
             amount = float(selected_row["price"] or 0) * int(quantity)
             con = connect()
             try:
                 cur = con.cursor()
-                cur.execute(
-                    "INSERT INTO returns (invoice, product, sku, quantity, reason, amount, date) VALUES (?,?,?,?,?,?,?)",
-                    (invoice, str(selected_row["product"]), selected_sku, int(quantity), reason,
-                     amount, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-                )
+                cur.execute("INSERT INTO returns (invoice,product,quantity,reason,amount,date) VALUES (?,?,?,?,?,?)",
+                    (invoice, product_name, int(quantity), reason, amount, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
                 if restock:
-                    cur.execute(
-                        "UPDATE products SET stock=stock+? WHERE sku=?",
-                        (int(quantity), selected_sku),
-                    )
+                    cur.execute("UPDATE products SET stock=stock+? WHERE name=?", (int(quantity), product_name))
                 con.commit()
                 st.success("Return recorded successfully.")
                 st.rerun()
@@ -1145,7 +1056,6 @@ elif page == "Returns":
                 st.error(f"Return could not be recorded: {e}")
             finally:
                 con.close()
-
     st.subheader("RETURN HISTORY")
     st.dataframe(read_sql("SELECT * FROM returns ORDER BY id DESC"), use_container_width=True)
 
@@ -1268,13 +1178,8 @@ elif page == "Settings":
 
     st.subheader("DATABASE INFORMATION")
 
-    st.write("Database:", DB)
-    st.write("Database engine: SQLite")
-
-    st.warning(
-        "Regularly back up your database. "
-        "Do not delete the database file if you want to preserve your records."
-    )
+    st.write("Database engine: Supabase PostgreSQL")
+    st.success("Your records are stored in the cloud database and remain available after app restarts and redeployments.")
 
     st.divider()
 
