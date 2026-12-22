@@ -116,140 +116,125 @@ hr {
 # ==========================================
 
 def connect():
-    con = sqlite3.connect(DB, timeout=30)
+    """Open a reliable SQLite connection for Streamlit reruns."""
+    con = sqlite3.connect(DB, timeout=30, check_same_thread=False)
     con.execute("PRAGMA foreign_keys = ON")
+    con.execute("PRAGMA busy_timeout = 30000")
     return con
 
 
-def setup_database():
+def _ensure_columns(cur, table, columns):
+    """Safely add columns when an older database already exists."""
+    cur.execute(f"PRAGMA table_info({table})")
+    existing = {row[1] for row in cur.fetchall()}
+    for column, definition in columns.items():
+        if column not in existing:
+            cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
+
+def setup_database():
     tables = [
-        """
-        CREATE TABLE IF NOT EXISTS users (
+        """CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
-            password TEXT NOT NULL
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS products (
+            password TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS products (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            sku TEXT UNIQUE NOT NULL,
-            category TEXT,
-            size TEXT,
-            color TEXT,
-            cost REAL DEFAULT 0,
-            price REAL DEFAULT 0,
-            stock INTEGER DEFAULT 0
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS customers (
+            name TEXT NOT NULL, sku TEXT UNIQUE NOT NULL,
+            category TEXT, size TEXT, color TEXT,
+            cost REAL DEFAULT 0, price REAL DEFAULT 0, stock INTEGER DEFAULT 0)""",
+        """CREATE TABLE IF NOT EXISTS customers (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
-            phone TEXT,
-            address TEXT
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS suppliers (
+            name TEXT, phone TEXT, address TEXT)""",
+        """CREATE TABLE IF NOT EXISTS suppliers (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
-            phone TEXT,
-            address TEXT
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS purchases (
+            name TEXT, phone TEXT, address TEXT)""",
+        """CREATE TABLE IF NOT EXISTS purchases (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            supplier TEXT,
-            product TEXT,
-            quantity INTEGER,
-            cost REAL,
-            total REAL,
-            date TEXT
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS sales (
+            supplier TEXT, product TEXT, quantity INTEGER,
+            cost REAL, total REAL, date TEXT)""",
+        """CREATE TABLE IF NOT EXISTS sales (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            invoice TEXT UNIQUE,
-            customer TEXT,
-            subtotal REAL,
-            discount REAL,
-            total REAL,
-            payment TEXT,
-            date TEXT
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS sale_items (
+            invoice TEXT UNIQUE, customer TEXT, subtotal REAL,
+            discount REAL, total REAL, payment TEXT, date TEXT)""",
+        """CREATE TABLE IF NOT EXISTS sale_items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            invoice TEXT,
-            product TEXT,
-            sku TEXT,
-            quantity INTEGER,
-            price REAL,
-            cost REAL,
-            total REAL
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS online_orders (
+            invoice TEXT, product TEXT, sku TEXT, quantity INTEGER,
+            price REAL, cost REAL, total REAL)""",
+        """CREATE TABLE IF NOT EXISTS online_orders (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            order_number TEXT,
-            customer TEXT,
-            phone TEXT,
-            product TEXT,
-            quantity INTEGER,
-            amount REAL,
-            status TEXT,
-            date TEXT
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS returns (
+            order_number TEXT, customer TEXT, phone TEXT, product TEXT,
+            quantity INTEGER, amount REAL, status TEXT, date TEXT)""",
+        """CREATE TABLE IF NOT EXISTS returns (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            invoice TEXT,
-            product TEXT,
-            quantity INTEGER,
-            reason TEXT,
-            amount REAL,
-            date TEXT
-        )
-        """
+            invoice TEXT, product TEXT, sku TEXT, quantity INTEGER,
+            reason TEXT, amount REAL, date TEXT)"""
     ]
 
-    con = connect()
+    # CREATE TABLE IF NOT EXISTS does not update an older table's columns.
+    # This migration prevents errors such as: no such column: password.
+    migrations = {
+        "users": {
+            "username": "TEXT DEFAULT 'admin'",
+            "password": "TEXT DEFAULT ''",
+        },
+        "products": {
+            "name": "TEXT DEFAULT ''", "sku": "TEXT DEFAULT ''",
+            "category": "TEXT", "size": "TEXT", "color": "TEXT",
+            "cost": "REAL DEFAULT 0", "price": "REAL DEFAULT 0",
+            "stock": "INTEGER DEFAULT 0",
+        },
+        "customers": {"name": "TEXT", "phone": "TEXT", "address": "TEXT"},
+        "suppliers": {"name": "TEXT", "phone": "TEXT", "address": "TEXT"},
+        "purchases": {
+            "supplier": "TEXT", "product": "TEXT", "quantity": "INTEGER DEFAULT 0",
+            "cost": "REAL DEFAULT 0", "total": "REAL DEFAULT 0", "date": "TEXT",
+        },
+        "sales": {
+            "invoice": "TEXT", "customer": "TEXT", "subtotal": "REAL DEFAULT 0",
+            "discount": "REAL DEFAULT 0", "total": "REAL DEFAULT 0",
+            "payment": "TEXT", "date": "TEXT",
+        },
+        "sale_items": {
+            "invoice": "TEXT", "product": "TEXT", "sku": "TEXT",
+            "quantity": "INTEGER DEFAULT 0", "price": "REAL DEFAULT 0",
+            "cost": "REAL DEFAULT 0", "total": "REAL DEFAULT 0",
+        },
+        "online_orders": {
+            "order_number": "TEXT", "customer": "TEXT", "phone": "TEXT",
+            "product": "TEXT", "quantity": "INTEGER DEFAULT 0",
+            "amount": "REAL DEFAULT 0", "status": "TEXT", "date": "TEXT",
+        },
+        "returns": {
+            "invoice": "TEXT", "product": "TEXT", "sku": "TEXT",
+            "quantity": "INTEGER DEFAULT 0", "reason": "TEXT",
+            "amount": "REAL DEFAULT 0", "date": "TEXT",
+        },
+    }
 
+    con = connect()
     try:
         cur = con.cursor()
-
+        cur.execute("PRAGMA journal_mode = WAL")
         for sql in tables:
             cur.execute(sql)
+        for table, columns in migrations.items():
+            _ensure_columns(cur, table, columns)
 
-        cur.execute(
-            "SELECT id FROM users WHERE username=?",
-            ("admin",)
-        )
+        # Support older installations that stored the hash under password_hash.
+        cur.execute("PRAGMA table_info(users)")
+        user_columns = {row[1] for row in cur.fetchall()}
+        if "password_hash" in user_columns:
+            cur.execute("UPDATE users SET password=password_hash WHERE (password IS NULL OR password='') AND password_hash IS NOT NULL")
 
+        cur.execute("SELECT 1 FROM users WHERE username=? LIMIT 1", ("admin",))
         if cur.fetchone() is None:
-            password = hashlib.sha256(
-                "admin123".encode()
-            ).hexdigest()
-
-            cur.execute(
-                "INSERT INTO users (username,password) VALUES (?,?)",
-                ("admin", password)
-            )
-
+            default_hash = hashlib.sha256("admin123".encode("utf-8")).hexdigest()
+            cur.execute("INSERT INTO users (username, password) VALUES (?, ?)", ("admin", default_hash))
         con.commit()
-
-    except sqlite3.Error:
+    except Exception:
         con.rollback()
         raise
-
     finally:
         con.close()
 
@@ -280,7 +265,12 @@ def money(value):
     return f"Rs. {float(value or 0):,.2f}"
 
 
-setup_database()
+try:
+    setup_database()
+except Exception as db_error:
+    st.error("Database setup failed. Check that the app folder is writable and the database is accessible.")
+    st.exception(db_error)
+    st.stop()
 
 
 # ==========================================
@@ -339,9 +329,10 @@ def login_screen():
                 cur = con.cursor()
 
                 cur.execute("""
-                    SELECT id FROM users
+                    SELECT 1 FROM users
                     WHERE username=? AND password=?
-                """, (username, password_hash))
+                    LIMIT 1
+                """, (username.strip(), password_hash))
 
                 user = cur.fetchone()
 
@@ -575,7 +566,7 @@ elif page == "POS Billing":
 
             if barcode.strip():
                 matched = products[
-                    products["sku"].str.lower() == barcode.strip().lower()
+                    products["sku"].fillna("").astype(str).str.lower() == barcode.strip().lower()
                 ]
 
                 if matched.empty:
@@ -639,7 +630,7 @@ elif page == "POS Billing":
             discount = st.number_input(
                 "DISCOUNT",
                 min_value=0.0,
-                max_value=float(subtotal),
+                max_value=max(0.0, float(subtotal)),
                 value=0.0
             )
 
@@ -658,6 +649,13 @@ elif page == "POS Billing":
             st.markdown(f"## TOTAL: {money(total)}")
 
             if st.button("COMPLETE SALE", use_container_width=True):
+
+                if not cart:
+                    st.error("Cart is empty. Add a product first.")
+                    st.stop()
+                if discount > subtotal:
+                    st.error("Discount cannot be greater than subtotal.")
+                    st.stop()
 
                 con = connect()
                 cur = con.cursor()
@@ -1017,15 +1015,15 @@ elif page == "Online Orders":
 
     if save:
 
-        if order_number and customer and product:
+        if order_number.strip() and customer.strip() and product.strip():
 
             execute("""
                 INSERT INTO online_orders
                 (order_number,customer,phone,product,quantity,amount,status,date)
-                VALUES (?,?,?,?,?,?,?,?,?)
+                VALUES (?,?,?,?,?,?,?,?)
             """, (
-                order_number, customer, phone, product,
-                quantity, amount, status,
+                order_number.strip(), customer.strip(), phone.strip(), product.strip(),
+                int(quantity), float(amount), status,
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             ))
 
@@ -1078,112 +1076,78 @@ elif page == "Returns":
     st.title("RETURNS & EXCHANGES")
 
     sales = read_sql("SELECT invoice FROM sales ORDER BY id DESC")
-    items = read_sql("SELECT * FROM sale_items ORDER BY id DESC")
+    all_items = read_sql("SELECT * FROM sale_items ORDER BY id DESC")
 
-    if sales.empty or items.empty:
-
-        st.info("No sales available.")
-
+    if sales.empty or all_items.empty:
+        st.info("No sales available for returns.")
     else:
-
         with st.form("return_form"):
+            invoice = st.selectbox("INVOICE", sales["invoice"].tolist())
+            invoice_items = all_items[all_items["invoice"] == invoice].copy()
 
-            invoice = st.selectbox(
-                "INVOICE",
-                sales["invoice"].tolist()
-            )
-
-            invoice_items = items[
-                items["invoice"] == invoice
-            ]
-
-            if invoice_items.empty:
-                st.warning("No products found.")
-                product = None
-                max_qty = 1
-
-            else:
-
-                product = st.selectbox(
-                    "PRODUCT",
-                    invoice_items["product"].tolist()
+            eligible = []
+            for _, row in invoice_items.iterrows():
+                returned = read_sql(
+                    "SELECT COALESCE(SUM(quantity), 0) AS qty FROM returns WHERE invoice=? AND sku=?",
+                    (invoice, str(row["sku"])),
                 )
+                already_returned = int(returned.iloc[0]["qty"] or 0)
+                remaining = int(row["quantity"] or 0) - already_returned
+                if remaining > 0:
+                    eligible.append({"sku": str(row["sku"]), "name": str(row["product"]), "remaining": remaining})
 
-                selected = invoice_items[
-                    invoice_items["product"] == product
-                ].iloc[0]
+            if eligible:
+                sku_options = [item["sku"] for item in eligible]
+                selected_sku = st.selectbox(
+                    "PRODUCT",
+                    sku_options,
+                    format_func=lambda sku: next(
+                        f"{item['name']} | SKU: {item['sku']} | Returnable: {item['remaining']}"
+                        for item in eligible if item["sku"] == sku
+                    ),
+                )
+                selected_info = next(item for item in eligible if item["sku"] == selected_sku)
+                selected_row = invoice_items[invoice_items["sku"].astype(str) == selected_sku].iloc[0]
+                quantity = st.number_input(
+                    "RETURN QUANTITY", min_value=1,
+                    max_value=int(selected_info["remaining"]), value=1, step=1,
+                )
+                reason = st.selectbox(
+                    "REASON", ["Size Issue", "Damaged Product", "Wrong Product", "Other"]
+                )
+                restock = st.checkbox("RESTOCK RETURNED ITEM", value=True)
+                save = st.form_submit_button("RECORD RETURN")
+            else:
+                selected_sku = None
+                selected_row = None
+                save = st.form_submit_button("NO RETURNABLE ITEMS", disabled=True)
 
-                max_qty = int(selected["quantity"])
-
-            quantity = st.number_input(
-                "RETURN QUANTITY",
-                min_value=1,
-                max_value=max_qty,
-                value=1
-            )
-
-            reason = st.selectbox(
-                "REASON",
-                [
-                    "Size Issue",
-                    "Damaged Product",
-                    "Wrong Product",
-                    "Other"
-                ]
-            )
-
-            restock = st.checkbox("RESTOCK RETURNED ITEM")
-
-            save = st.form_submit_button("RECORD RETURN")
-
-        if save and product:
-
-            selected = invoice_items[
-                invoice_items["product"] == product
-            ].iloc[0]
-
-            amount = float(selected["price"]) * quantity
-
+        if save and selected_row is not None:
+            amount = float(selected_row["price"] or 0) * int(quantity)
             con = connect()
-            cur = con.cursor()
-
             try:
-
-                cur.execute("""
-                    INSERT INTO returns
-                    (invoice,product,quantity,reason,amount,date)
-                    VALUES (?,?,?,?,?,?)
-                """, (
-                    invoice, product, quantity, reason,
-                    amount,
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                ))
-
+                cur = con.cursor()
+                cur.execute(
+                    "INSERT INTO returns (invoice, product, sku, quantity, reason, amount, date) VALUES (?,?,?,?,?,?,?)",
+                    (invoice, str(selected_row["product"]), selected_sku, int(quantity), reason,
+                     amount, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                )
                 if restock:
-                    cur.execute("""
-                        UPDATE products
-                        SET stock=stock+?
-                        WHERE sku=?
-                    """, (quantity, selected["sku"]))
-
+                    cur.execute(
+                        "UPDATE products SET stock=stock+? WHERE sku=?",
+                        (int(quantity), selected_sku),
+                    )
                 con.commit()
-
-                st.success("Return recorded.")
+                st.success("Return recorded successfully.")
                 st.rerun()
-
             except Exception as e:
                 con.rollback()
-                st.error(str(e))
-
+                st.error(f"Return could not be recorded: {e}")
             finally:
                 con.close()
 
     st.subheader("RETURN HISTORY")
-
-    st.dataframe(
-        read_sql("SELECT * FROM returns ORDER BY id DESC"),
-        use_container_width=True
-    )
+    st.dataframe(read_sql("SELECT * FROM returns ORDER BY id DESC"), use_container_width=True)
 
 
 # ==========================================
@@ -1274,7 +1238,7 @@ elif page == "Settings":
         ).hexdigest()
 
         user = read_sql(
-            "SELECT id FROM users WHERE username=? AND password=?",
+            "SELECT 1 AS valid FROM users WHERE username=? AND password=? LIMIT 1",
             ("admin", old_hash)
         )
 
