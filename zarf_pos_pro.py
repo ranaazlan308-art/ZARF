@@ -123,12 +123,9 @@ hr {
 # DATABASE
 # ==========================================
 
-def connect():
-    return sqlite3.connect(DB, check_same_thread=False)
-
 
 def setup_database():
-    con = connect()
+    con = sqlite3.connect(DB)
     cur = con.cursor()
 
     cur.execute("""
@@ -235,8 +232,8 @@ def setup_database():
     )
     """)
 
-    cur.execute("SELECT COUNT(*) FROM users")
-    if cur.fetchone()[0] == 0:
+    cur.execute("SELECT id FROM users WHERE username=?", ("admin",))
+    if cur.fetchone() is None:
         password = hashlib.sha256("admin123".encode()).hexdigest()
         cur.execute(
             "INSERT INTO users (username,password) VALUES (?,?)",
@@ -245,10 +242,6 @@ def setup_database():
 
     con.commit()
     con.close()
-
-
-setup_database()
-
 
 # ==========================================
 # DATABASE HELPERS
